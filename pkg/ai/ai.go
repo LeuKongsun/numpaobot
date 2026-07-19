@@ -212,6 +212,12 @@ func migrateThreadColumns() error {
 	if err := ensureColumn("chat_settings", "voice_response", "INTEGER DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := ensureColumn("chat_settings", "yap_level", "INTEGER DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn("chat_settings", "owner_only", "INTEGER DEFAULT 0"); err != nil {
+		return err
+	}
 
 	hasThreadID, err := hasColumn("chat_summaries", "thread_id")
 	if err != nil {
@@ -1053,6 +1059,13 @@ func sanitizeMessageSequence(msgs []Message) []Message {
 			}
 		}
 		finalMsgs = append(finalMsgs, m)
+	}
+	// Pass 4: Ensure the last message is not an assistant message unless it has tool_calls
+	if len(finalMsgs) > 0 {
+		lastIdx := len(finalMsgs) - 1
+		if finalMsgs[lastIdx].Role == "assistant" && len(finalMsgs[lastIdx].ToolCalls) == 0 {
+			finalMsgs = finalMsgs[:lastIdx]
+		}
 	}
 	return finalMsgs
 }
