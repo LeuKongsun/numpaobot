@@ -1,0 +1,393 @@
+package bot
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math/rand"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"telegram-bot/pkg/ai"
+	"telegram-bot/pkg/config"
+	"telegram-bot/pkg/search"
+
+	tb "gopkg.in/telebot.v3"
+)
+
+func ReactToMessage(token string, chatID int64, messageID int, emoji string) {
+	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/setMessageReaction", token)
+
+	type ReactionItem struct {
+		Type  string `json:"type"`
+		Emoji string `json:"emoji"`
+	}
+	type ReactPayload struct {
+		ChatID    int64          `json:"chat_id"`
+		MessageID int            `json:"message_id"`
+		Reaction  []ReactionItem `json:"reaction"`
+	}
+
+	payload := ReactPayload{
+		ChatID:    chatID,
+		MessageID: messageID,
+		Reaction: []ReactionItem{
+			{Type: "emoji", Emoji: emoji},
+		},
+	}
+
+	jsonData, err := json.Marshal(payload)
+	if err != nil {
+		log.Printf("Error marshaling reaction payload: %v", err)
+		return
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Post(apiURL, "application/json", bytes.NewBuffer(jsonData))
+	if err != nil {
+		log.Printf("Error sending reaction: %v", err)
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		log.Printf("Telegram reaction API returned non-OK status %d: %s", resp.StatusCode, string(body))
+	}
+}
+
+func Setup(bot *tb.Bot, token string) {
+	// Helper function to send messages with thread/topic routing if in a forum thread
+	sendWithTopic := func(c tb.Context, text string, opts ...interface{}) error {
+		if c.Message() != nil && c.Message().ThreadID != 0 {
+			found := false
+			for _, opt := range opts {
+				if sendOpt, ok := opt.(*tb.SendOptions); ok {
+					sendOpt.ThreadID = c.Message().ThreadID
+					found = true
+					break
+				}
+			}
+			if !found {
+				opts = append(opts, &tb.SendOptions{ThreadID: c.Message().ThreadID})
+			}
+		}
+		return c.Send(text, opts...)
+	}
+
+	notifyWithTopic := func(c tb.Context, action tb.ChatAction) error {
+		if c.Message() != nil && c.Message().ThreadID != 0 {
+			return bot.Notify(c.Recipient(), action, c.Message().ThreadID)
+		}
+		return c.Notify(action)
+	}
+
+	// Middleware for private chat authorization
+	bot.Use(func(next tb.HandlerFunc) tb.HandlerFunc {
+		return func(c tb.Context) error {
+			chat := c.Chat()
+			sender := c.Sender()
+			if chat.Type == tb.ChatPrivate {
+				// Allow owner (Kongsun)
+				if sender.Username == config.OwnerUsername {
+					if config.ReadOwnerID() != chat.ID {
+						_ = config.WriteOwnerID(chat.ID)
+					}
+					return next(c)
+				}
+				// Completely ignore anyone else in private chat
+				return nil
+			}
+			// Groups are open
+			return next(c)
+		}
+	})
+
+	// Command /start
+	bot.Handle("/start", func(c tb.Context) error {
+		return sendWithTopic(c, "Hello! I am an AI-powered assistant. Type any question, paste a link to let me read it, or use the admin options!")
+	})
+
+	// Command /help
+	bot.Handle("/help", func(c tb.Context) error {
+		helpText := "Here are the available commands:\n" +
+			"/start - Initialize the bot\n" +
+			"/ping - Check if the bot is online\n" +
+			"/help - Show this message\n\n" +
+			"Admin commands (Kongsun only):\n" +
+			"system: <new prompt> - Update the system configuration instructions.\n" +
+			"/aggressive [on|off] - Toggle or set aggressive (roasting) mode.\n" +
+			"/proactive [on|off] - Toggle or set proactive (random interjection) mode.\n\n" +
+			"To search: use '/search <query>' to search the web."
+		return sendWithTopic(c, helpText)
+	})
+
+	// Command /ping
+	bot.Handle("/ping", func(c tb.Context) error {
+		return sendWithTopic(c, "pong 🏓")
+	})
+
+	// Command /aggressive
+	bot.Handle("/aggressive", func(c tb.Context) error {
+		if c.Sender().Username != config.OwnerUsername && c.Sender().ID != config.ReadOwnerID() {
+			return sendWithTopic(c, "You do not have permission to modify settings.")
+		}
+		args := c.Args()
+		settings := config.ReadSettings()
+		if len(args) > 0 {
+			val := strings.ToLower(args[0])
+			if val == "on" || val == "true" {
+				settings.Aggressive = true
+			} else if val == "off" || val == "false" {
+				settings.Aggressive = false
+			} else {
+				return sendWithTopic(c, "Usage: /aggressive [on|off]")
+			}
+		} else {
+			settings.Aggressive = !settings.Aggressive
+		}
+
+		if err := config.WriteSettings(settings); err != nil {
+			return sendWithTopic(c, "Failed to save settings.")
+		}
+
+		status := "OFF"
+		if settings.Aggressive {
+			status = "ON"
+		}
+		return sendWithTopic(c, fmt.Sprintf("Aggressive mode is now %s.", status))
+	})
+
+	// Command /proactive
+	bot.Handle("/proactive", func(c tb.Context) error {
+		if c.Sender().Username != config.OwnerUsername && c.Sender().ID != config.ReadOwnerID() {
+			return sendWithTopic(c, "You do not have permission to modify settings.")
+		}
+		args := c.Args()
+		settings := config.ReadSettings()
+		if len(args) > 0 {
+			val := strings.ToLower(args[0])
+			if val == "on" || val == "true" {
+				settings.Proactive = true
+			} else if val == "off" || val == "false" {
+				settings.Proactive = false
+			} else {
+				return sendWithTopic(c, "Usage: /proactive [on|off]")
+			}
+		} else {
+			settings.Proactive = !settings.Proactive
+		}
+
+		if err := config.WriteSettings(settings); err != nil {
+			return sendWithTopic(c, "Failed to save settings.")
+		}
+
+		status := "OFF"
+		if settings.Proactive {
+			status = "ON"
+		}
+		return sendWithTopic(c, fmt.Sprintf("Proactive mode is now %s.", status))
+	})
+
+	// Handle text messages
+	bot.Handle(tb.OnText, func(c tb.Context) error {
+		msgText := c.Text()
+		sender := c.Sender()
+		chat := c.Chat()
+
+		// 1. Check if the message is a system instructions update command from the owner
+		isSystemCommand := strings.HasPrefix(strings.ToLower(msgText), "system:") || strings.HasPrefix(strings.ToLower(msgText), "/system")
+		if isSystemCommand {
+			if sender.Username == config.OwnerUsername {
+				newPrompt := ""
+				if strings.HasPrefix(strings.ToLower(msgText), "system:") {
+					newPrompt = strings.TrimSpace(msgText[len("system:"):])
+				} else {
+					newPrompt = strings.TrimSpace(msgText[len("/system"):])
+				}
+
+				if newPrompt == "" {
+					return sendWithTopic(c, "Please provide instructions. Usage: system: <instructions>")
+				}
+
+				err := config.WriteSystemPrompt(newPrompt)
+				if err != nil {
+					log.Printf("Error writing system prompt: %v\n", err)
+					return sendWithTopic(c, "Error updating system configuration.")
+				}
+				return sendWithTopic(c, "System instructions updated successfully!")
+			} else {
+				// Quietly ignore or reply warning
+				return sendWithTopic(c, "You do not have permission to modify system configuration.")
+			}
+		}
+
+		// 2. Determine if the bot should reply based on the first rule:
+		isMentioned := false
+		if chat.Type == tb.ChatPrivate {
+			isMentioned = true
+		} else {
+			botUsername := "@" + bot.Me.Username
+			if strings.Contains(msgText, botUsername) {
+				isMentioned = true
+				msgText = strings.ReplaceAll(msgText, botUsername, "")
+				msgText = strings.TrimSpace(msgText)
+			}
+			if c.Message().ReplyTo != nil && c.Message().ReplyTo.Sender.ID == bot.Me.ID {
+				isMentioned = true
+			}
+		}
+
+		if !isMentioned {
+			settings := config.ReadSettings()
+			if settings.Proactive && chat.Type != tb.ChatPrivate {
+				if rand.Float64() < settings.ProactiveRate {
+					isMentioned = true
+					log.Printf("[Proactive] Decided to interject in chat %s (%d) on message: '%s'\n", chat.Title, chat.ID, msgText)
+				}
+			}
+		}
+
+		if !isMentioned {
+			return nil
+		}
+
+		// Trigger reaction "👀" immediately when the bot decides to reply
+		go ReactToMessage(token, chat.ID, c.Message().ID, "👀")
+
+		log.Printf("[Message] [Chat: %s (%s)] %s: %s\n", chat.Title, chat.Type, sender.Username, msgText)
+
+		// 3. Scan for Search queries (Web)
+		var searchContext string
+		var isWebSearch bool
+		var query string
+
+		msgTextLower := strings.ToLower(msgText)
+		if strings.HasPrefix(msgTextLower, "/search ") {
+			query = strings.TrimSpace(msgText[len("/search "):])
+			isWebSearch = true
+		} else if strings.HasPrefix(msgTextLower, "search ") {
+			query = strings.TrimSpace(msgText[len("search "):])
+			isWebSearch = true
+		}
+
+		if isWebSearch && query != "" {
+			log.Printf("Performing web search for: %s\n", query)
+			notifyWithTopic(c, tb.Typing)
+			results, err := search.SearchWeb(query)
+			if err != nil {
+				log.Printf("Web search error: %v\n", err)
+				searchContext = fmt.Sprintf("[Failed to retrieve web search results: %v]", err)
+			} else {
+				log.Printf("Web search succeeded: %d bytes\n", len(results))
+				searchContext = results
+			}
+			// Replace msgText with the actual search query so the AI has a natural context
+			msgText = query
+		}
+
+		// 4. Scan for URLs to download web page context
+		var webpageContext string
+		urlRegex := regexp.MustCompile(`https?://[^\s]+`)
+		foundURL := urlRegex.FindString(msgText)
+		if foundURL != "" {
+			log.Printf("Found URL to fetch: %s\n", foundURL)
+			notifyWithTopic(c, tb.Typing)
+			text, err := search.FetchWebpageText(foundURL)
+			if err != nil {
+				log.Printf("Error fetching webpage: %v\n", err)
+				webpageContext = fmt.Sprintf("[Failed to retrieve content from URL: %v]", err)
+			} else {
+				log.Printf("Webpage fetched successfully. Extract size: %d chars\n", len(text))
+				webpageContext = text
+			}
+		}
+
+		// Append the user's message to chat history
+		senderName := sender.Username
+		if senderName == "" {
+			senderName = sender.FirstName
+			if sender.LastName != "" {
+				senderName += " " + sender.LastName
+			}
+		}
+		userMsg := ai.Message{Role: "user", Content: fmt.Sprintf("[%s]: %s", senderName, msgText)}
+		ai.AppendToHistory(chat.ID, userMsg)
+
+		// Retrieve history for sending to AI
+		chatHistory := ai.GetHistory(chat.ID)
+
+		// Show typing indicator
+		notifyWithTopic(c, tb.Typing)
+
+		reply, err := ai.GetAIResponse(chatHistory, webpageContext, searchContext)
+		if err != nil {
+			log.Printf("AI Error: %v\n", err)
+			return sendWithTopic(c, "Sorry, I had trouble processing that request.")
+		}
+
+		// Check if the reply is a search directive, e.g. [SEARCH: query]
+		maxAttempts := 3
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			trimmedReply := strings.TrimSpace(reply)
+			reSearch := regexp.MustCompile("(?s)(?i)^\\[SEARCH:\\s*(.*?)\\s*\\]$")
+			match := reSearch.FindStringSubmatch(trimmedReply)
+			if len(match) > 1 {
+				searchQuery := strings.TrimSpace(match[1])
+				if searchQuery != "" {
+					log.Printf("AI requested auto-search (attempt %d/%d) for: %s\n", attempt, maxAttempts, searchQuery)
+					notifyWithTopic(c, tb.Typing)
+					results, err := search.SearchWeb(searchQuery)
+					if err != nil {
+						log.Printf("Auto-search error: %v\n", err)
+						searchContext = fmt.Sprintf("[Failed to retrieve web search results: %v]", err)
+					} else {
+						log.Printf("Auto-search succeeded: %d bytes\n", len(results))
+						searchContext = results
+					}
+
+					// If we are at the last attempt, instruct the AI to stop searching and answer
+					if attempt == maxAttempts-1 {
+						searchContext += "\n\n[System: This is the final search attempt. You must answer the user's query now based on these results. Do not respond with another [SEARCH: ...] command.]"
+					}
+
+					// Query the AI again with the updated search context
+					notifyWithTopic(c, tb.Typing)
+					reply, err = ai.GetAIResponse(chatHistory, webpageContext, searchContext)
+					if err != nil {
+						log.Printf("AI Error after auto-search: %v\n", err)
+						return sendWithTopic(c, "Sorry, I had trouble processing that request.")
+					}
+					// Continue the loop to check the new reply
+					continue
+				}
+			}
+			// If it's not a search request, break the loop
+			break
+		}
+
+		// If the final reply is still a search directive after all attempts, format a user-friendly fallback response
+		finalTrimmed := strings.TrimSpace(reply)
+		reSearch := regexp.MustCompile("(?s)(?i)^\\[SEARCH:\\s*(.*?)\\s*\\]$")
+		match := reSearch.FindStringSubmatch(finalTrimmed)
+		if len(match) > 1 {
+			searchQuery := strings.TrimSpace(match[1])
+			reply = fmt.Sprintf("I searched the web for '%s' but couldn't find enough clear information to provide a solid answer.", searchQuery)
+		}
+
+		// Append assistant's reply to history
+		assistantMsg := ai.Message{Role: "assistant", Content: reply}
+		ai.AppendToHistory(chat.ID, assistantMsg)
+
+		log.Printf("[Reply] Sending reply: %s\n", reply)
+		err = sendWithTopic(c, reply)
+		if err != nil {
+			log.Printf("Send Error: %v\n", err)
+		}
+		return err
+	})
+}
